@@ -64,8 +64,10 @@ def handoff(app, image, generation, source_release):
     table = 'cdm_egress_resume_' + generation
     created, switched, namespaces = [], [], {}
     report = {'applied': False, 'source_commit': record['commit'], 'image': image,
-              'purpose': 'strict new admission with bounded tolerance of probe uncertainty for established tunnels',
-              'established_grace_seconds': 300, 'audit_paths': [], 'new_containers': {}}
+              'purpose': 'strict exact-exit admission with bounded wait-and-forward and established-stream uncertainty grace',
+              'established_grace_seconds': 600,
+              'admission_wait_seconds': {'web': 12.0, 'dns': 6.0},
+              'audit_paths': [], 'new_containers': {}}
     with app.lock(), ExitStack() as stack:
         if manifest.exists():
             raise RuntimeError('generation already registered; inspect instead of repeating')
@@ -76,7 +78,18 @@ def handoff(app, image, generation, source_release):
                for i in old.values()):
             raise RuntimeError('current component ownership differs')
         protected = {i['Name']: brief(i) for i in old.values()}
-        for registration in (app.private / 'configs').glob('egress-capacity-hotfix-*.json'):
+        old_egress_dns = None
+        dns_egress_check = run(docker + ['inspect', app.project + '-egress-dns-1'], check=False)
+        if dns_egress_check.returncode == 0:
+            candidate_dns = json.loads(dns_egress_check.stdout)[0]
+            if (candidate_dns.get('Config', {}).get('Labels') or {}).get('com.docker.compose.project') != app.project:
+                raise RuntimeError('current egress-dns component ownership differs')
+            if not candidate_dns['State']['Running']:
+                raise RuntimeError('split egress-dns-1 container exists but is not running')
+            old_egress_dns = candidate_dns
+            protected[candidate_dns['Name']] = brief(candidate_dns)
+        superseded = []
+        for registration in sorted((app.private / 'configs').glob('egress-capacity-hotfix-*.json')):
             data = json.loads(registration.read_text())
             if data.get('applied'):
                 for value in data.get('new_containers', {}).values():
@@ -84,6 +97,8 @@ def handoff(app, image, generation, source_release):
                     if not info['State']['Running']:
                         raise RuntimeError('registered forwarder is not running')
                     protected[info['Name']] = brief(info)
+                if data.get('route_active', True) and re.fullmatch(r'cdm_egress_resume_[0-9]{8}', data.get('table', '')):
+                    superseded.append((registration, data))
         current = json.loads((app.state / 'config/exit-monitor.json').read_text())
         pin = app.config['exit']
         if any(current[k] != pin[k] for k in ['parent_host', 'parent_port', 'expected_exit']):
@@ -98,7 +113,11 @@ def handoff(app, image, generation, source_release):
         subnet = ipaddress.ip_network(network['IPAM']['Config'][0]['Subnet'])
         occupied = {x['IPv4Address'].split('/')[0] for x in (network.get('Containers') or {}).values()}
         old_ip = old['egress']['NetworkSettings']['Networks'][upstream]['IPAddress']
-        available = [str(ipaddress.IPv4Address(old_ip) + n) for n in range(1, 10)
+        old_dns_ip = (old_egress_dns['NetworkSettings']['Networks'][upstream]['IPAddress']
+                      if old_egress_dns and upstream in old_egress_dns['NetworkSettings']['Networks']
+                      else old_ip)
+        original_destinations = {'gateway': old_ip, 'dns': old_dns_ip}
+        available = [str(ipaddress.IPv4Address(old_ip) + n) for n in range(1, 30)
                      if ipaddress.IPv4Address(old_ip) + n in subnet
                      and str(ipaddress.IPv4Address(old_ip) + n) not in occupied]
         if len(available) < 2:
@@ -126,7 +145,8 @@ def handoff(app, image, generation, source_release):
                 raise RuntimeError('cannot snapshot sandbox namespace rules')
             (backup / (role + '-before.nft')).write_text(before.stdout)
         report.update(before=protected, parent_host=current['parent_host'], parent_port=current['parent_port'],
-                      expected_exit=current['expected_exit'], table=table, backup=str(backup))
+                      expected_exit=current['expected_exit'], table=table, backup=str(backup),
+                      original_destinations=original_destinations)
         atomic_json(manifest, report)
         try:
             for role, address, peer, capacity in [
@@ -136,7 +156,8 @@ def handoff(app, image, generation, source_release):
                        'trusted_gateway_ips': [peer] if role == 'web' else [],
                        'trusted_dns_ips': [peer] if role == 'dns' else [], 'max_sessions': capacity,
                        'expected_exit': current['expected_exit'], 'exit_lease': '/run/cdm-exit/lease.json',
-                       'established_grace_seconds': 300}
+                       'established_grace_seconds': 600,
+                       'admission_wait_seconds': 12.0 if role == 'web' else 6.0}
                 path = app.state / 'config' / ('egress-resilience-' + role + '-' + generation + '.json')
                 audit = 'events-resilience-' + role + '-' + generation + '.jsonl'
                 atomic_json(path, cfg)
@@ -185,8 +206,19 @@ def handoff(app, image, generation, source_release):
                 if not ipaddress.ip_address(numeric).is_global:
                     raise RuntimeError('configured exit probe did not resolve to a public IPv4')
                 path = (url.path or '/') + ('?' + url.query if url.query else '')
-                observed = run(docker + ['exec', old['gateway']['Id'], 'python3', '-c', IP_PROBE,
-                                        available[0], numeric, url.hostname, path], timeout=25).stdout.strip()
+                observed = ''
+                last_probe_err = None
+                for _attempt in range(3):
+                    try:
+                        observed = run(docker + ['exec', old['gateway']['Id'], 'python3', '-c', IP_PROBE,
+                                                available[0], numeric, url.hostname, path], timeout=25).stdout.strip()
+                        if observed:
+                            break
+                    except Exception as exc:
+                        last_probe_err = exc
+                        time.sleep(1)
+                if not observed:
+                    raise RuntimeError(f'new relay exit probe failed: {last_probe_err}')
                 if observed != current['expected_exit']:
                     raise RuntimeError('new relay exact exit verification failed')
                 report['exit_checks'].append({'endpoint': endpoint, 'observed_exit': observed})
@@ -197,29 +229,50 @@ def handoff(app, image, generation, source_release):
             # live translations at the next planned main restart.
             report.update(applied=True, route_active=False, stage='prepared')
             atomic_json(manifest, report)
+            deleted_tables = {}
             for role, address in [('dns', available[1]), ('gateway', available[0])]:
                 if any(brief(inspect(value['id'])) != value for value in protected.values()):
                     raise RuntimeError('a protected live component changed; refusing handoff')
-                rules = (f'add table ip {table}\n'
-                         f'add chain ip {table} output {{ type nat hook output priority -110; policy accept; }}\n'
-                         f'add rule ip {table} output ip daddr {old_ip} tcp dport 8080 tcp flags & (syn | ack) == syn dnat to {address}:8080\n')
+                orig_dest = original_destinations[role]
+                prior_deletes = []
+                prior_restores = []
+                for _reg_path, reg_data in superseded:
+                    old_table = reg_data['table']
+                    listed = nft(role, ['list', 'table', 'ip', old_table])
+                    if listed.returncode == 0:
+                        prior_deletes.append(f'delete table ip {old_table}\n')
+                        prior_restores.append(listed.stdout)
+                rules = (''.join(prior_deletes)
+                         + f'add table ip {table}\n'
+                         + f'add chain ip {table} output {{ type nat hook output priority -110; policy accept; }}\n'
+                         + f'add rule ip {table} output ip daddr {orig_dest} tcp dport 8080 tcp flags & (syn | ack) == syn dnat to {address}:8080\n')
                 checked = nft(role, ['-c', '-f', '-'], input=rules)
                 if checked.returncode:
                     raise RuntimeError('new namespace route preflight failed')
                 applied = nft(role, ['-f', '-'], input=rules)
                 if applied.returncode:
                     raise RuntimeError('new namespace route failed')
+                deleted_tables[role] = prior_restores
                 switched.append(role)
                 report['switched_namespaces'] = list(switched)
                 atomic_json(manifest, report)
-            report.update(applied=True, route_active=True, stage='active',
-                          after={name: brief(inspect(value['id'])) for name, value in protected.items()})
-            if report['after'] != protected:
+            after = {name: brief(inspect(value['id'])) for name, value in protected.items()}
+            if after != protected:
                 raise RuntimeError('live component changed during handoff')
+            report.update(applied=True, route_active=True, stage='active',
+                          superseded_tables=[d['table'] for _, d in superseded],
+                          after=after)
             atomic_json(manifest, report)
+            for reg_path, reg_data in superseded:
+                reg_data.update(route_active=False, superseded_by=generation)
+                atomic_json(reg_path, reg_data)
         except Exception:
             for role in reversed(switched):
-                nft(role, ['delete', 'table', 'ip', table])
+                restores = deleted_tables.get(role, [])
+                if restores:
+                    nft(role, ['-f', '-'], input=f'delete table ip {table}\n' + ''.join(restores))
+                else:
+                    nft(role, ['delete', 'table', 'ip', table])
             if not switched:
                 for name in created:
                     run(docker + ['rm', '-f', name], check=False)

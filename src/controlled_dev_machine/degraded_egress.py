@@ -37,6 +37,9 @@ class RelayConfig:
     # New connections always require a fresh lease. Existing tunnels retain
     # their admitted route through a bounded period of probe uncertainty.
     established_grace_seconds: float = 300.0
+    # Optional bounded wait before dialing upstream when a new connection arrives
+    # during transient probe uncertainty (never on revoked/wrong-exit state).
+    admission_wait_seconds: float = 0.0
     max_sessions: int = 64
     test_mode: bool = False
     fixture_targets: tuple[tuple[str, int], ...] = ()
@@ -69,6 +72,9 @@ class RelayConfig:
         if (isinstance(self.established_grace_seconds, bool) or not isinstance(self.established_grace_seconds, (int, float))
                 or not math.isfinite(self.established_grace_seconds) or not 0 <= self.established_grace_seconds <= 900):
             raise ValueError("established_grace_seconds must be between 0 and 900 seconds")
+        if (isinstance(self.admission_wait_seconds, bool) or not isinstance(self.admission_wait_seconds, (int, float))
+                or not math.isfinite(self.admission_wait_seconds) or not 0 <= self.admission_wait_seconds <= 30):
+            raise ValueError("admission_wait_seconds must be between 0 and 30 seconds")
         if type(self.max_sessions) is not int or not 1 <= self.max_sessions <= 256:
             raise ValueError("max_sessions must be between 1 and 256")
         if self.fixture_targets and not self.test_mode:
@@ -81,10 +87,10 @@ class RelayConfig:
     def from_mapping(cls, mapping: dict, *, audit_path: Path):
         allowed = {"parent_host", "parent_port", "upstream_host", "upstream_port",
                    "trusted_dns_ips", "trusted_gateway_ips", "header_timeout",
-                   "idle_timeout", "session_timeout", "established_grace_seconds", "max_sessions", "fixture_targets", "expected_exit", "exit_lease"}
+                   "idle_timeout", "session_timeout", "established_grace_seconds", "admission_wait_seconds", "max_sessions", "fixture_targets", "expected_exit", "exit_lease"}
         if not isinstance(mapping, dict) or set(mapping) - allowed:
             raise ValueError("unknown or invalid relay configuration")
-        values = {key: mapping[key] for key in ("header_timeout", "idle_timeout", "session_timeout", "established_grace_seconds", "max_sessions") if key in mapping}
+        values = {key: mapping[key] for key in ("header_timeout", "idle_timeout", "session_timeout", "established_grace_seconds", "admission_wait_seconds", "max_sessions") if key in mapping}
         for old, new in (("parent_host", "upstream_host"), ("parent_port", "upstream_port")):
             if old in mapping and new in mapping:
                 raise ValueError("ambiguous parent configuration")
@@ -332,6 +338,52 @@ def _relay(client, parent, config, audit, lease_started=0.0, audit_context=None)
                 last_activity = time.monotonic()
 
 
+def _wait_for_valid_lease(config: RelayConfig, newer_than: float,
+                          wait_slots: threading.BoundedSemaphore,
+                          client_sock: socket.socket) -> tuple[bool, float, str]:
+    """Wait up to admission_wait_seconds for a fresh valid lease before dialing upstream.
+
+    Never waits on a confirmed revocation (exit-mismatch, readiness failure, etc.)
+    and never admits a connection without a fresh valid lease.
+    """
+    state = exit_lease_state(config, newer_than=newer_than)
+    if state == "valid":
+        return True, 0.0, "destination-approved"
+    if state == "revoked" or config.admission_wait_seconds <= 0:
+        return False, 0.0, "exit-lease-invalid"
+    if not wait_slots.acquire(blocking=False):
+        return False, 0.0, "exit-lease-wait-limit"
+    started = time.monotonic()
+    deadline = started + config.admission_wait_seconds
+    client_has_buffered_data = False
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False, round(time.monotonic() - started, 3), "exit-lease-invalid"
+            step = min(0.2, remaining)
+            if client_has_buffered_data:
+                time.sleep(step)
+            else:
+                try:
+                    readable, _, _ = select.select([client_sock], [], [], step)
+                    if readable:
+                        peek = client_sock.recv(1, socket.MSG_PEEK)
+                        if not peek:
+                            return False, round(time.monotonic() - started, 3), "client-disconnected-waiting"
+                        client_has_buffered_data = True
+                        time.sleep(step)
+                except OSError:
+                    return False, round(time.monotonic() - started, 3), "client-disconnected-waiting"
+            state = exit_lease_state(config, newer_than=newer_than)
+            if state == "valid":
+                return True, round(time.monotonic() - started, 3), "destination-approved"
+            if state == "revoked":
+                return False, round(time.monotonic() - started, 3), "exit-lease-revoked"
+    finally:
+        wait_slots.release()
+
+
 class _Handler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         try:
@@ -348,6 +400,7 @@ class _Handler(socketserver.BaseRequestHandler):
         target = None
         status = 403
         reason = "untrusted-source"
+        waited_seconds = 0.0
         if trusted:
             if not config.upstream_host:
                 status, reason = 503, "parent-unconfigured"
@@ -359,13 +412,14 @@ class _Handler(socketserver.BaseRequestHandler):
                 except (UnicodeError, ValueError, OSError) as exc:
                     status, reason = 403, str(exc)
                 else:
-                    if exit_lease_valid(config, newer_than=self.server.lease_started):
-                        status, reason = 200, "destination-approved"
-                    else:
-                        status, reason = 503, "exit-lease-invalid"
+                    admitted, waited_seconds, reason = _wait_for_valid_lease(
+                        config, self.server.lease_started, self.server._wait_slots, self.request
+                    )
+                    status = 200 if admitted else 503
+        extra = {"waited_seconds": waited_seconds} if waited_seconds > 0 else {}
         try:
             self.server.audit.write(source=source, target=target,
-                                    result="allow" if status == 200 else "reject", reason=reason)
+                                    result="allow" if status == 200 else "reject", reason=reason, **extra)
         except OSError:
             _respond(self.request, 503)
             return
@@ -417,6 +471,7 @@ class RelayServer(socketserver.ThreadingTCPServer):
         self.lease_started = time.monotonic()
         self.audit = _Audit(config.audit_path)
         self._slots = threading.BoundedSemaphore(config.max_sessions)
+        self._wait_slots = threading.BoundedSemaphore(max(1, min(config.max_sessions // 2, 64)))
         super().__init__(address, _Handler)
 
     def process_request(self, request, client_address):

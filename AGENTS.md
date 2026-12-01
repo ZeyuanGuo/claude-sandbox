@@ -13,3 +13,5 @@
 - Claude's own automatic cleanup behavior is outside the current change; do not modify it without a new user request.
 
 - New connections require a fresh exact-exit lease. An admitted connection may retain its fixed route for the configured bounded established-connection grace through an intact probe timeout or expiry. Confirmed wrong exits, parent/boot changes, malformed/missing control metadata, readiness failure and audit failure still close immediately. Never extend or fabricate a lease to keep existing streams alive.
+
+- New connections may wait up to the configured bounded `admission_wait_seconds` (0..30s; 12s web, 6s DNS) before dialing upstream when the lease is temporarily `probe-failed` or `expired`. Zero upstream bytes are sent until a fresh exact-exit lease is verified; confirmed `revoked`/`exit-mismatch` rejects immediately with 503. Pure timeout probe rounds (`probe-failed` with zero wrong-exit observation) preserve an intact unexpired lease without extending its 15-second deadline.

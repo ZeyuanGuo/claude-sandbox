@@ -33,7 +33,7 @@ _TCP_CLIENT_TIMEOUT_SECONDS = 2.0
 # UDP, TCP and lease servers share one 128-pid container budget. Keep the
 # three bounded pools below that limit even when all request types burst.
 _DNS_MAX_WORKERS = 48
-_LEASE_EXPIRY_GRACE_SECONDS = 60
+_LEASE_EXPIRY_GRACE_SECONDS = 180
 _DNS_CACHE_MAX_ENTRIES = 4096
 
 
@@ -425,12 +425,17 @@ class DohClient:
     def query(self, packet: bytes) -> tuple[bytes, dict[str, str]]:
         if len(packet) > _MAX_DNS_MESSAGE:
             raise ValueError("DNS 查询超过最大长度")
-        try:
-            return self._query_once(packet)
-        except OSError:
-            # Retry only the same fixed DoH path. A cold double-hop tunnel may
-            # lose its first TLS handshake, but must never select another exit.
-            return self._query_once(packet)
+        last_exc: OSError | None = None
+        for delay in (0.0, 0.5, 1.0):
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                return self._query_once(packet)
+            except OSError as exc:
+                # Retry only the same fixed DoH path with brief backoff. Never select another exit.
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
 
     def _query_once(self, packet: bytes) -> tuple[bytes, dict[str, str]]:
         endpoint = self.endpoint

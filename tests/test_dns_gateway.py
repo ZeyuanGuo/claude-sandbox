@@ -525,7 +525,7 @@ def test_dns_log_records_the_effective_lease_ttl(tmp_path) -> None:
     assert gateway.resolve(query, "192.0.2.10") == response
     record = json.loads(record_path.read_text(encoding="utf-8"))
     assert record["effective_ttl"] == 60
-    assert record["lease_grace_seconds"] == 60
+    assert record["lease_grace_seconds"] == 180
     assert record["lease_id"]
 
 
@@ -618,7 +618,7 @@ def test_dns_cached_fallback_rejects_subsecond_remaining_lease(monkeypatch, tmp_
     )
     assert gateway.resolve(query, "192.0.2.10") == response
 
-    now = 1119.5
+    now = 1239.5
     fallback = gateway.resolve(query, "192.0.2.10")
     assert struct.unpack("!H", fallback[2:4])[0] & 0x000F == 2
 
