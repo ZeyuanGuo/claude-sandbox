@@ -202,8 +202,23 @@ def handoff(app, image, generation, source_release):
             import socket
             for endpoint in current['probe_urls']:
                 url = urlsplit(endpoint)
-                numeric = socket.getaddrinfo(url.hostname, 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
-                if not ipaddress.ip_address(numeric).is_global:
+                numeric = ''
+                try:
+                    candidate = socket.getaddrinfo(url.hostname, 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+                    if ipaddress.ip_address(candidate).is_global:
+                        numeric = candidate
+                except OSError:
+                    pass
+                if not numeric:
+                    try:
+                        resolved = run(docker + ['exec', old['gateway']['Id'], 'python3', '-c',
+                                                 'import socket,sys;print(socket.getaddrinfo(sys.argv[1],443,socket.AF_INET,socket.SOCK_STREAM)[0][4][0])',
+                                                 url.hostname], timeout=15).stdout.strip()
+                        if resolved and ipaddress.ip_address(resolved).is_global:
+                            numeric = resolved
+                    except Exception:
+                        pass
+                if not numeric:
                     raise RuntimeError('configured exit probe did not resolve to a public IPv4')
                 path = (url.path or '/') + ('?' + url.query if url.query else '')
                 observed = ''
