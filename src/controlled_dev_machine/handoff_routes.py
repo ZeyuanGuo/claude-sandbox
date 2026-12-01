@@ -41,10 +41,14 @@ def route_present(document, table, original, destination):
 
 def reconcile_active_handoffs(app):
     registrations = []
+    superseded_tables = []
     for path in sorted((app.private / "configs").glob("egress-capacity-hotfix-*.json")):
         data = json.loads(path.read_text())
         if data.get("applied") and re.fullmatch(r"cdm_egress_resume_[0-9]{8}", data.get("table", "")):
-            registrations.append((path, data))
+            if data.get("superseded_by") and not data.get("route_active"):
+                superseded_tables.append(data["table"])
+            else:
+                registrations.append((path, data))
     if not registrations:
         return {"registered": False, "restored": []}
     path, data = registrations[-1]
@@ -68,7 +72,21 @@ def reconcile_active_handoffs(app):
     net = json.loads(app.run(app.docker + ["network", "inspect", network]).stdout)[0]
     if not net["Internal"] or net.get("EnableIPv6"):
         raise RuntimeError("handoff network must remain internal and IPv4-only")
-    original = str(ipaddress.IPv4Address(current["egress"]["NetworkSettings"]["Networks"][network]["IPAddress"]))
+    default_original = str(ipaddress.IPv4Address(current["egress"]["NetworkSettings"]["Networks"][network]["IPAddress"]))
+    live_dns_original = default_original
+    try:
+        dns_egress = inspect(app.project + "-egress-dns-1")
+        if (dns_egress["Config"].get("Labels") or {}).get("com.docker.compose.project") == app.project:
+            live_dns_original = str(ipaddress.IPv4Address(dns_egress["NetworkSettings"]["Networks"][network]["IPAddress"]))
+    except Exception:
+        pass
+    orig_map = data.get("original_destinations") or {}
+    if orig_map:
+        if orig_map.get("gateway") and str(ipaddress.IPv4Address(orig_map["gateway"])) != default_original:
+            raise RuntimeError("handoff gateway original destination drifted from live egress IP")
+        if orig_map.get("dns") and str(ipaddress.IPv4Address(orig_map["dns"])) != live_dns_original:
+            raise RuntimeError("handoff dns original destination drifted from live egress-dns IP")
+    originals = {"gateway": default_original, "dns": live_dns_original}
     plans = []
     with ExitStack() as stack:
         for role, relay_role in (("gateway", "web"), ("dns", "dns")):
@@ -96,10 +114,23 @@ def reconcile_active_handoffs(app):
                     raise RuntimeError("handoff namespace nft command failed: " + result.stderr[:250])
                 return result.stdout
             before = nft(["-j", "list", "ruleset"])
-            present = route_present(json.loads(before), table, original, destination)
-            script = (f"add table ip {table}\n"
-                      f"add chain ip {table} output {{ type nat hook output priority -110; policy accept; }}\n"
-                      f"add rule ip {table} output ip daddr {original} tcp dport 8080 tcp flags & (syn | ack) == syn dnat to {destination}:8080\n")
+            before_doc = json.loads(before)
+            original = originals[role]
+            present = route_present(before_doc, table, original, destination)
+            stale_present = sorted({
+                e["table"]["name"] for e in before_doc.get("nftables", [])
+                if "table" in e and e["table"].get("family") == "ip"
+                and re.fullmatch(r"cdm_egress_resume_[0-9]{8}", e["table"].get("name", ""))
+                and e["table"]["name"] != table
+            })
+            delete_stale = "".join(f"delete table ip {t}\n" for t in stale_present)
+            script = (delete_stale
+                      + ("" if present else (
+                          f"add table ip {table}\n"
+                          f"add chain ip {table} output {{ type nat hook output priority -110; policy accept; }}\n"
+                          f"add rule ip {table} output ip daddr {original} tcp dport 8080 tcp flags & (syn | ack) == syn dnat to {destination}:8080\n")))
+            if stale_present:
+                present = False
             if not present:
                 nft(["-c", "-f", "-"], script)
             plans.append((role, peer, nft, before, script, present, destination))
@@ -121,7 +152,7 @@ def reconcile_active_handoffs(app):
                 if not present:
                     nft(["-f", "-"], script)
                     applied.append((role, nft))
-                if not route_present(json.loads(nft(["-j", "list", "ruleset"])), table, original, dest):
+                if not route_present(json.loads(nft(["-j", "list", "ruleset"])), table, originals[role], dest):
                     raise RuntimeError("handoff route validation failed")
             if missing or data.get("active_namespaces") != active:
                 data["active_namespaces"] = active
